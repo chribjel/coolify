@@ -37,6 +37,61 @@ class ServicesController extends Controller
         return serializeApiResponse($service);
     }
 
+    private function applyServiceUrls(Service $service, array $urls, string $teamId): ?array
+    {
+        $errors = [];
+
+        foreach ($urls as $item) {
+            $name = data_get($item, 'name');
+            $urls = data_get($item, 'url');
+
+            if (blank($name)) {
+                $errors[] = 'Service container name is required to apply URLs.';
+
+                continue;
+            }
+
+            $application = $service->applications()->where('name', $name)->first();
+            if (! $application) {
+                $errors[] = "Service container with '{$name}' not found.";
+
+                continue;
+            }
+
+            if (filled($urls)) {
+                $urls = str($urls)->replaceStart(',', '')->replaceEnd(',', '')->trim();
+                $urls = str($urls)->explode(',')->map(function ($url) use (&$errors) {
+                    $url = trim($url);
+                    if (! filter_var($url, FILTER_VALIDATE_URL)) {
+                        $errors[] = 'Invalid URL: '.$url;
+                    }
+
+                    return str($url)->lower();
+                })->filter(fn ($u) => $u->isNotEmpty())->unique()->implode(',');
+
+                if ($urls) {
+                    $result = checkIfDomainIsAlreadyUsedViaAPI(collect(explode(',', $urls)), $teamId, $application->uuid);
+                    if ($result['hasConflicts']) {
+                        foreach ($result['conflicts'] as $conflict) {
+                            $errors[] = $conflict['message'];
+                        }
+                    }
+                }
+            } else {
+                $urls = null;
+            }
+
+            $application->fqdn = $urls;
+            $application->save();
+        }
+
+        if (! empty($errors)) {
+            return ['errors' => $errors];
+        }
+
+        return null;
+    }
+
     #[OA\Get(
         summary: 'List',
         description: 'List all services.',
@@ -115,6 +170,17 @@ class ServicesController extends Controller
                         'destination_uuid' => ['type' => 'string', 'description' => 'Destination UUID. Required if server has multiple destinations.'],
                         'instant_deploy' => ['type' => 'boolean', 'default' => false, 'description' => 'Start the service immediately after creation.'],
                         'docker_compose_raw' => ['type' => 'string', 'description' => 'The base64 encoded Docker Compose content.'],
+                        'urls' => [
+                            'type' => 'array',
+                            'description' => 'Array of URLs to be applied to containers of a service.',
+                            'items' => new OA\Schema(
+                                type: 'object',
+                                properties: [
+                                    'name' => ['type' => 'string', 'description' => 'The service name as defined in docker-compose.'],
+                                    'url' => ['type' => 'string', 'description' => 'Comma-separated list of domains (e.g. "http://app.coolify.io,https://app2.coolify.io").'],
+                                ],
+                            ),
+                        ],
                     ],
                 ),
             ),
@@ -152,7 +218,7 @@ class ServicesController extends Controller
     )]
     public function create_service(Request $request)
     {
-        $allowedFields = ['type', 'name', 'description', 'project_uuid', 'environment_name', 'environment_uuid', 'server_uuid', 'destination_uuid', 'instant_deploy', 'docker_compose_raw'];
+        $allowedFields = ['type', 'name', 'description', 'project_uuid', 'environment_name', 'environment_uuid', 'server_uuid', 'destination_uuid', 'instant_deploy', 'docker_compose_raw', 'urls'];
 
         $teamId = getTeamIdFromToken();
         if (is_null($teamId)) {
@@ -176,6 +242,9 @@ class ServicesController extends Controller
             'name' => 'string|max:255',
             'description' => 'string|nullable',
             'instant_deploy' => 'boolean',
+            'urls' => 'array|nullable',
+            'urls.*.name' => 'string|required',
+            'urls.*.url' => 'string|nullable',
         ]);
 
         $extraFields = array_diff(array_keys($request->all()), $allowedFields);
@@ -296,6 +365,16 @@ class ServicesController extends Controller
                 // Apply service-specific application prerequisites
                 applyServiceApplicationPrerequisites($service);
 
+                if ($request->has('urls') && is_array($request->urls)) {
+                    $urlResult = $this->applyServiceUrls($service, $request->urls, $teamId);
+                    if ($urlResult !== null) {
+                        return response()->json([
+                            'message' => 'Validation failed.',
+                            'errors' => $urlResult['errors'],
+                        ], 422);
+                    }
+                }
+
                 if ($instantDeploy) {
                     StartService::dispatch($service);
                 }
@@ -311,12 +390,12 @@ class ServicesController extends Controller
                 return response()->json([
                     'uuid' => $service->uuid,
                     'domains' => $domains,
-                ]);
+                ])->setStatusCode(201);
             }
 
             return response()->json(['message' => 'Service not found.', 'valid_service_types' => $serviceKeys], 404);
         } elseif (filled($request->docker_compose_raw)) {
-            $allowedFields = ['name', 'description', 'project_uuid', 'environment_name', 'environment_uuid', 'server_uuid', 'destination_uuid', 'instant_deploy', 'docker_compose_raw', 'connect_to_docker_network'];
+            $allowedFields = ['name', 'description', 'project_uuid', 'environment_name', 'environment_uuid', 'server_uuid', 'destination_uuid', 'instant_deploy', 'docker_compose_raw', 'connect_to_docker_network', 'urls'];
 
             $validator = customApiValidator($request->all(), [
                 'project_uuid' => 'string|required',
@@ -329,6 +408,9 @@ class ServicesController extends Controller
                 'instant_deploy' => 'boolean',
                 'connect_to_docker_network' => 'boolean',
                 'docker_compose_raw' => 'string|required',
+                'urls' => 'array|nullable',
+                'urls.*.name' => 'string|required',
+                'urls.*.url' => 'string|nullable',
             ]);
 
             $extraFields = array_diff(array_keys($request->all()), $allowedFields);
@@ -423,6 +505,17 @@ class ServicesController extends Controller
             $service->save();
 
             $service->parse(isNew: true);
+
+            if ($request->has('urls') && is_array($request->urls)) {
+                $urlResult = $this->applyServiceUrls($service, $request->urls, $teamId);
+                if ($urlResult !== null) {
+                    return response()->json([
+                        'message' => 'Validation failed.',
+                        'errors' => $urlResult['errors'],
+                    ], 422);
+                }
+            }
+
             if ($instantDeploy) {
                 StartService::dispatch($service);
             }
@@ -622,6 +715,17 @@ class ServicesController extends Controller
                             'instant_deploy' => ['type' => 'boolean', 'description' => 'The flag to indicate if the service should be deployed instantly.'],
                             'connect_to_docker_network' => ['type' => 'boolean', 'default' => false, 'description' => 'Connect the service to the predefined docker network.'],
                             'docker_compose_raw' => ['type' => 'string', 'description' => 'The base64 encoded Docker Compose content.'],
+                            'urls' => [
+                                'type' => 'array',
+                                'description' => 'Array of URLs to be applied to containers of a service.',
+                                'items' => new OA\Schema(
+                                    type: 'object',
+                                    properties: [
+                                        'name' => ['type' => 'string', 'description' => 'The service name as defined in docker-compose.'],
+                                        'url' => ['type' => 'string', 'description' => 'Comma-separated list of domains (e.g. "http://app.coolify.io,https://app2.coolify.io").'],
+                                    ],
+                                ),
+                            ],
                         ],
                     )
                 ),
@@ -681,7 +785,7 @@ class ServicesController extends Controller
 
         $this->authorize('update', $service);
 
-        $allowedFields = ['name', 'description', 'instant_deploy', 'docker_compose_raw', 'connect_to_docker_network'];
+        $allowedFields = ['name', 'description', 'instant_deploy', 'docker_compose_raw', 'connect_to_docker_network', 'urls'];
 
         $validator = customApiValidator($request->all(), [
             'name' => 'string|max:255',
@@ -689,6 +793,9 @@ class ServicesController extends Controller
             'instant_deploy' => 'boolean',
             'connect_to_docker_network' => 'boolean',
             'docker_compose_raw' => 'string|nullable',
+            'urls' => 'array|nullable',
+            'urls.*.name' => 'string|required',
+            'urls.*.url' => 'string|nullable',
         ]);
 
         $extraFields = array_diff(array_keys($request->all()), $allowedFields);
@@ -753,6 +860,17 @@ class ServicesController extends Controller
         $service->save();
 
         $service->parse();
+
+        if ($request->has('urls') && is_array($request->urls)) {
+            $urlResult = $this->applyServiceUrls($service, $request->urls, $teamId);
+            if ($urlResult !== null) {
+                return response()->json([
+                    'message' => 'Validation failed.',
+                    'errors' => $urlResult['errors'],
+                ], 422);
+            }
+        }
+
         if ($request->instant_deploy) {
             StartService::dispatch($service);
         }
